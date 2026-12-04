@@ -211,9 +211,31 @@ def state_line(name, dec, st, stats):
             f"(seuil de rentabilité {100 / (1 + RR):.0f} % hors spread)")
 
 
+CHAT_ID = ""  # rempli par find_chat_id()
+
+
+def find_chat_id(saved):
+    """Id de la conversation Telegram : le secret TELEGRAM_CHAT_ID s'il existe, sinon celui déjà
+    trouvé (state.json), sinon la personne qui a écrit au bot en dernier (il suffit de lui écrire « salut »)."""
+    cid = os.environ.get("TELEGRAM_CHAT_ID", "").strip() or str(saved.get("_chat_id", "") or "")
+    token = os.environ.get("TELEGRAM_TOKEN", "").strip()
+    if cid or not token:
+        return cid
+    try:
+        with urllib.request.urlopen(f"https://api.telegram.org/bot{token}/getUpdates", timeout=30) as r:
+            updates = json.load(r).get("result", [])
+    except urllib.error.HTTPError as e:
+        raise RuntimeError(f"Telegram refuse la clé (erreur {e.code}) : vérifie le secret TELEGRAM_TOKEN.") from None
+    for u in reversed(updates):
+        msg = u.get("message") or u.get("edited_message") or {}
+        if msg.get("chat", {}).get("id"):
+            return str(msg["chat"]["id"])
+    return ""
+
+
 def send(text):
     token = os.environ.get("TELEGRAM_TOKEN", "").strip()
-    chat = os.environ.get("TELEGRAM_CHAT_ID", "").strip()
+    chat = CHAT_ID
     if not token or not chat:
         print("[pas de Telegram configuré, message affiché]\n" + text + "\n")
         return
@@ -223,7 +245,7 @@ def send(text):
     except urllib.error.HTTPError as e:
         # On n'affiche jamais le token : seulement le code d'erreur de Telegram
         raise RuntimeError(f"Telegram a refusé le message (erreur {e.code}). "
-                           "Vérifie TELEGRAM_TOKEN et TELEGRAM_CHAT_ID, et que tu as écrit /start à ton bot.") from None
+                           "Vérifie le secret TELEGRAM_TOKEN, et que tu as écrit « salut » à ton bot.") from None
 
 
 # ───── Programme principal ───────────────────────────────────────────────────
@@ -232,6 +254,16 @@ def main():
     saved = json.loads(STATE_FILE.read_text()) if STATE_FILE.exists() else {}
     new_saved = dict(saved)
     lines, errors = [], []
+
+    global CHAT_ID
+    if mode != "--history":
+        CHAT_ID = find_chat_id(saved)
+        if os.environ.get("TELEGRAM_TOKEN", "").strip() and not CHAT_ID:
+            print("ERREUR : ouvre ton bot dans Telegram, appuie sur Démarrer et envoie-lui « salut », "
+                  "puis relance.", file=sys.stderr)
+            sys.exit(1)
+        if CHAT_ID and not os.environ.get("TELEGRAM_CHAT_ID", "").strip():
+            new_saved["_chat_id"] = CHAT_ID
 
     cache = {}
     for symbol, (name, dec) in MARKETS.items():
@@ -266,7 +298,7 @@ def main():
 
     if mode == "--history":
         print("\n" + "\n".join(lines))
-    elif mode == "--test" or not saved:
+    elif mode == "--test" or all(k not in saved for k in MARKETS):
         head = "✅ Bot de signaux connecté.\n\n" if mode == "--test" else "🚀 Bot de signaux démarré.\n\n"
         send(head + "\n".join(lines) + "\n\n" + GOLD_NOTE + "\n\nSignaux sur bougies d'1 h. Outil d'analyse : pas un conseil en investissement.")
 
