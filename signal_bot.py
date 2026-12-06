@@ -12,19 +12,24 @@ et n'est pas un conseil en investissement.
 
 Utilisation :
   python signal_bot.py            calcule les signaux et envoie les nouveaux sur Telegram
-  python signal_bot.py --test     envoie un message de test avec l'état actuel de chaque marché
+  python signal_bot.py --test     envoie un message de test, avec le graphique et l'analyse de chaque marché
+  python signal_bot.py --matin    envoie tout de suite le point du matin
   python signal_bot.py --history  affiche les derniers signaux et les statistiques (rien n'est envoyé)
 
 Sans les variables TELEGRAM_TOKEN et TELEGRAM_CHAT_ID, les messages sont affichés au lieu d'être envoyés.
 Aucune dépendance : seulement la bibliothèque standard de Python.
 """
+import io
 import json
 import os
+import subprocess
+import uuid
 import sys
 import time
 import urllib.error
 import urllib.parse
 import urllib.request
+from datetime import datetime, timezone, timedelta
 from pathlib import Path
 
 # ───── Réglages ──────────────────────────────────────────────────────────────
@@ -43,6 +48,8 @@ SL_ATR = 1.5        # stop = 1,5 x ATR
 RR = 2.0            # objectif = 2 x le risque
 BAR_SECONDS = 3600  # bougies d'1 heure
 MAX_CATCHUP = 6     # au plus 6 bougies rattrapées si le bot a raté des passages
+CHART_BARS = 120    # le graphique montre les 120 dernières bougies d'1 h (5 jours)
+RECAP_HOUR = 8      # point du matin à 8 h, heure de Paris, du lundi au vendredi
 
 STATE_FILE = Path(__file__).with_name("state.json")
 
@@ -174,6 +181,186 @@ def run_signals(bars):
     return events, state, {"wins": wins, "losses": losses}
 
 
+# ───── Analyse (boussole 1 h) ────────────────────────────────────────────────
+def rsi(values, length=14):
+    out = [None] * len(values)
+    if len(values) <= length:
+        return out
+    gains = [max(values[i] - values[i - 1], 0) for i in range(1, len(values))]
+    losses = [max(values[i - 1] - values[i], 0) for i in range(1, len(values))]
+    ag, al = sum(gains[:length]) / length, sum(losses[:length]) / length
+    for i in range(length, len(values)):
+        if i > length:
+            ag = (ag * (length - 1) + gains[i - 1]) / length
+            al = (al * (length - 1) + losses[i - 1]) / length
+        out[i] = 100.0 if al == 0 else 100 - 100 / (1 + ag / al)
+    return out
+
+
+def swing_levels(bars, price, look=CHART_BARS, k=5):
+    """Résistance la plus proche au-dessus du prix et support le plus proche en dessous (sommets/creux récents)."""
+    b = bars[-look:]
+    highs = [b[i][2] for i in range(k, len(b) - k) if b[i][2] == max(x[2] for x in b[i - k:i + k + 1])]
+    lows = [b[i][3] for i in range(k, len(b) - k) if b[i][3] == min(x[3] for x in b[i - k:i + k + 1])]
+    above = [h for h in highs if h > price]
+    below = [l for l in lows if l < price]
+    return (min(above) if above else None), (max(below) if below else None)
+
+
+def analyze(bars):
+    c = [b[4] for b in bars]
+    ef, es, et = ema(c, FAST), ema(c, SLOW), ema(c, TREND)
+    r = rsi(c)[-1]
+    price = c[-1]
+    if price > et[-1] and es[-1] > et[-1]:
+        bias, arrow, side = "HAUSSIÈRE", "⬆️", "achats seulement"
+        trend = "prix et EMA 50 au-dessus de l'EMA 200"
+    elif price < et[-1] and es[-1] < et[-1]:
+        bias, arrow, side = "BAISSIÈRE", "⬇️", "ventes seulement"
+        trend = "prix et EMA 50 sous l'EMA 200"
+    else:
+        bias, arrow, side = "NEUTRE", "↔️", "pas de sens clair, prudence"
+        trend = "prix et moyennes mélangés autour de l'EMA 200"
+    if r >= 70:
+        mom = "surachat, risque de repli"
+    elif r >= 55:
+        mom = "haussier"
+    elif r <= 30:
+        mom = "survente, risque de rebond"
+    elif r <= 45:
+        mom = "baissier"
+    else:
+        mom = "neutre"
+    res, sup = swing_levels(bars, price)
+    ch24 = (price / c[-25] - 1) * 100 if len(c) > 25 else 0.0
+    return {"bias": bias, "arrow": arrow, "side": side, "trend": trend, "rsi": r, "mom": mom,
+            "res": res, "sup": sup, "ch24": ch24, "price": price, "ema": (ef, es, et)}
+
+
+def analysis_text(name, dec, an, st, stats):
+    p = lambda x: f"{x:.{dec}f}"
+    if st["pos"] == 1:
+        now = f"ACHAT depuis {p(st['entry'])} (stop {p(st['stop'])}, objectif {p(st['target'])})"
+    elif st["pos"] == -1:
+        now = f"VENTE depuis {p(st['entry'])} (stop {p(st['stop'])}, objectif {p(st['target'])})"
+    else:
+        now = "aucun"
+    total = stats["wins"] + stats["losses"]
+    rate = f"{100 * stats['wins'] / total:.0f} % sur {total} signaux" if total else "pas encore de signal terminé"
+    lv = []
+    if an["res"] is not None:
+        lv.append(f"Résistance {p(an['res'])}")
+    if an["sup"] is not None:
+        lv.append(f"Support {p(an['sup'])}")
+    return (f"🧭 {name} — boussole 1 h : {an['bias']} {an['arrow']}\n"
+            f"Sens des scalps selon la règle : {an['side']}\n"
+            f"Prix {p(an['price'])} ({an['ch24']:+.2f} % sur 24 h)\n"
+            f"Tendance : {an['trend']}\n"
+            f"Élan : RSI {an['rsi']:.0f} ({an['mom']})\n"
+            + (" · ".join(lv) + "\n" if lv else "")
+            + f"Signal en cours : {now}\n"
+            f"Réussite 60 j : {rate} (seuil {100 / (1 + RR):.0f} %)")
+
+
+DISCLAIMER = "⚠️ Lecture calculée par des règles fixes : pas une prévision ni un conseil en investissement."
+
+
+# ───── Graphique ─────────────────────────────────────────────────────────────
+def load_pyplot():
+    """matplotlib s'installe tout seul sur GitHub la première fois. Sans lui, le bot envoie du texte seul."""
+    try:
+        import matplotlib
+    except ImportError:
+        subprocess.run([sys.executable, "-m", "pip", "install", "--quiet", "matplotlib"], check=False)
+        try:
+            import matplotlib
+        except ImportError:
+            return None
+    matplotlib.use("Agg")
+    import matplotlib.pyplot as plt
+    return plt
+
+
+def make_chart(name, dec, bars, events, st, an):
+    """Image PNG : bougies d'1 h, EMA 20/50/200, flèches des signaux, stop/objectif, support/résistance."""
+    plt = load_pyplot()
+    if plt is None:
+        return None
+    from matplotlib.patches import Rectangle
+
+    off = max(0, len(bars) - CHART_BARS)
+    b = bars[off:]
+    n = len(b)
+    bg, fg, grid = "#131722", "#d1d4dc", "#2a2e39"
+    up, dn = "#26a69a", "#ef5350"
+    fig, ax = plt.subplots(figsize=(10, 5.6), dpi=110)
+    fig.patch.set_facecolor(bg)
+    ax.set_facecolor(bg)
+
+    for i, (_, o, h, l, c) in enumerate(b):
+        col = up if c >= o else dn
+        ax.vlines(i, l, h, color=col, linewidth=0.8)
+        ax.add_patch(Rectangle((i - 0.35, min(o, c)), 0.7, max(abs(c - o), (h - l) * 0.02 or 1e-9),
+                               facecolor=col, edgecolor=col))
+
+    ef, es, et = an["ema"]
+    for serie, col, lab, lw in ((ef, "#26a69a", "EMA 20", 1), (es, "#ef9a9a", "EMA 50", 1), (et, "#2962ff", "EMA 200", 1.8)):
+        ys = serie[off:]
+        xs = [i for i, y in enumerate(ys) if y is not None]
+        ax.plot(xs, [ys[i] for i in xs], color=col, linewidth=lw, label=lab)
+
+    lo = min(x[3] for x in b)
+    hi = max(x[2] for x in b)
+    pad = (hi - lo) * 0.04
+    idx = {x[0]: i for i, x in enumerate(b)}
+    for ts, kind, d in events:
+        if ts in idx and kind in ("achat", "vente"):
+            i = idx[ts]
+            if kind == "achat":
+                ax.scatter(i, b[i][3] - pad, marker="^", s=120, color="#00e676", zorder=5)
+            else:
+                ax.scatter(i, b[i][2] + pad, marker="v", s=120, color="#ff1744", zorder=5)
+
+    lines_ = []
+    if st["pos"] != 0:
+        lines_ += [(st["target"], "#00e676", "--", "Objectif"), (st["stop"], "#ff1744", "--", "Stop")]
+    if an["res"] is not None:
+        lines_.append((an["res"], "#9598a1", ":", "Résistance"))
+    if an["sup"] is not None:
+        lines_.append((an["sup"], "#9598a1", ":", "Support"))
+    lines_.sort(key=lambda x: x[0])
+    ymin = min([lo] + [x[0] for x in lines_])
+    ymax = max([hi] + [x[0] for x in lines_])
+    gap = (ymax - ymin) * 0.055  # écart minimum entre deux étiquettes pour qu'elles ne se chevauchent pas
+    last_y = None
+    for y, col, style, text in lines_:
+        ax.axhline(y, color=col, linestyle=style, linewidth=1)
+        ty = y if last_y is None else max(y, last_y + gap)
+        ax.text(n + 0.5, ty, f" {text} {y:.{dec}f}", color=col, va="center", fontsize=8,
+                bbox=dict(facecolor=bg, edgecolor="none", pad=1.5), zorder=6)
+        last_y = ty
+
+    ticks = []
+    for i, x in enumerate(b):
+        if time.gmtime(x[0]).tm_hour == 0 and (not ticks or i - ticks[-1] >= 12):
+            ticks.append(i)
+    ax.set_xticks(ticks)
+    ax.set_xticklabels([time.strftime("%d/%m", time.gmtime(b[i][0])) for i in ticks])
+    ax.set_xlim(-1, n + 14)
+    ax.tick_params(colors=fg, labelsize=8)
+    ax.yaxis.tick_right()
+    ax.grid(color=grid, linewidth=0.6)
+    for sp in ax.spines.values():
+        sp.set_color(grid)
+    ax.legend(loc="upper left", fontsize=8, facecolor=bg, edgecolor=grid, labelcolor=fg)
+    ax.set_title(f"{name} · 1 h · {an['price']:.{dec}f} · boussole {an['bias']}", color=fg, fontsize=11, loc="left")
+
+    buf = io.BytesIO()
+    fig.savefig(buf, format="png", bbox_inches="tight", facecolor=bg)
+    plt.close(fig)
+    return buf.getvalue()
+
+
 # ───── Messages ──────────────────────────────────────────────────────────────
 def fmt_time(ts):
     return time.strftime("%d/%m %H:%M UTC", time.gmtime(ts + BAR_SECONDS))
@@ -233,19 +420,47 @@ def find_chat_id(saved):
     return ""
 
 
-def send(text):
+PREVIEW_DIR = os.environ.get("PREVIEW_DIR", "")  # en local : dossier où enregistrer les images au lieu de les envoyer
+
+
+def send(text, photo=None):
     token = os.environ.get("TELEGRAM_TOKEN", "").strip()
     chat = CHAT_ID
     if not token or not chat:
+        if photo and PREVIEW_DIR:
+            path = Path(PREVIEW_DIR) / f"graphique_{uuid.uuid4().hex[:6]}.png"
+            path.write_bytes(photo)
+            print(f"[image enregistrée : {path}]")
         print("[pas de Telegram configuré, message affiché]\n" + text + "\n")
         return
-    data = urllib.parse.urlencode({"chat_id": chat, "text": text}).encode()
     try:
-        urllib.request.urlopen(f"https://api.telegram.org/bot{token}/sendMessage", data=data, timeout=30)
+        if photo:
+            if len(text) > 1024:  # limite Telegram pour le texte sous une image
+                text = text[:1020] + "…"
+            boundary = uuid.uuid4().hex
+            body = b""
+            for k, v in (("chat_id", chat), ("caption", text)):
+                body += (f"--{boundary}\r\nContent-Disposition: form-data; name=\"{k}\"\r\n\r\n{v}\r\n").encode()
+            body += (f"--{boundary}\r\nContent-Disposition: form-data; name=\"photo\"; filename=\"graphique.png\"\r\n"
+                     "Content-Type: image/png\r\n\r\n").encode() + photo + f"\r\n--{boundary}--\r\n".encode()
+            req = urllib.request.Request(f"https://api.telegram.org/bot{token}/sendPhoto", data=body,
+                                         headers={"Content-Type": f"multipart/form-data; boundary={boundary}"})
+            urllib.request.urlopen(req, timeout=60)
+        else:
+            data = urllib.parse.urlencode({"chat_id": chat, "text": text}).encode()
+            urllib.request.urlopen(f"https://api.telegram.org/bot{token}/sendMessage", data=data, timeout=30)
     except urllib.error.HTTPError as e:
         # On n'affiche jamais le token : seulement le code d'erreur de Telegram
         raise RuntimeError(f"Telegram a refusé le message (erreur {e.code}). "
                            "Vérifie le secret TELEGRAM_TOKEN, et que tu as écrit « salut » à ton bot.") from None
+
+
+def now_paris():
+    try:
+        from zoneinfo import ZoneInfo
+        return datetime.now(ZoneInfo("Europe/Paris"))
+    except Exception:  # pas de base de fuseaux horaires : heure d'hiver de Paris
+        return datetime.now(timezone.utc) + timedelta(hours=1)
 
 
 # ───── Programme principal ───────────────────────────────────────────────────
@@ -266,6 +481,7 @@ def main():
             new_saved["_chat_id"] = CHAT_ID
 
     cache = {}
+    results = []  # (clé, nom, décimales, bougies, événements, état, stats, analyse)
     for symbol, (name, dec) in MARKETS.items():
         try:
             bars = get_market(symbol, cache)
@@ -275,32 +491,55 @@ def main():
         if len(bars) < TREND + 2:
             errors.append(f"{name} : pas assez d'historique ({len(bars)} bougies)")
             continue
-
         events, st, stats = run_signals(bars)
+        an = analyze(bars)
+        results.append((symbol, name, dec, bars, events, st, stats, an))
         lines.append(state_line(name, dec, st, stats))
 
-        if mode == "--history":
+    def report(header):
+        """Un message d'en-tête, puis le graphique et l'analyse de chaque marché."""
+        send(header + "\n\n" + GOLD_NOTE + "\n\n" + DISCLAIMER)
+        for symbol, name, dec, bars, events, st, stats, an in results:
+            send(analysis_text(name, dec, an, st, stats), make_chart(name, dec, bars, events, st, an))
+
+    if mode == "--history":
+        for symbol, name, dec, bars, events, st, stats, an in results:
             print(f"\n=== {name} : 10 derniers événements")
             for ev in events[-10:]:
                 print(event_message(name, dec, ev).replace("\n", " | "))
-            continue
-
-        if mode == "--test":
-            continue  # le test n'avance pas l'état : aucun signal n'est sauté
-        last_seen = saved.get(symbol)
-        new_saved[symbol] = st["time"]
-        if last_seen is None:
-            continue  # premier lancement : on note où on en est, sans renvoyer tout l'historique
-        min_time = max(last_seen, st["time"] - (MAX_CATCHUP - 1) * BAR_SECONDS - 1)
-        for ev in events:
-            if ev[0] > min_time:
-                send(event_message(name, dec, ev))
-
-    if mode == "--history":
         print("\n" + "\n".join(lines))
-    elif mode == "--test" or all(k not in saved for k in MARKETS):
-        head = "✅ Bot de signaux connecté.\n\n" if mode == "--test" else "🚀 Bot de signaux démarré.\n\n"
-        send(head + "\n".join(lines) + "\n\n" + GOLD_NOTE + "\n\nSignaux sur bougies d'1 h. Outil d'analyse : pas un conseil en investissement.")
+    elif mode == "--test":
+        report("✅ Bot de signaux connecté. Voici à quoi ressemblent les messages :")
+    elif mode == "--matin":
+        report("☀️ Point du matin — boussole 1 h")
+    else:
+        first_run = all(k not in saved for k in MARKETS)
+        for symbol, name, dec, bars, events, st, stats, an in results:
+            last_seen = saved.get(symbol)
+            new_saved[symbol] = st["time"]
+            if last_seen is None:
+                continue  # premier lancement : on note où on en est, sans renvoyer tout l'historique
+            min_time = max(last_seen, st["time"] - (MAX_CATCHUP - 1) * BAR_SECONDS - 1)
+            for ev in events:
+                if ev[0] > min_time:
+                    msg = event_message(name, dec, ev)
+                    if ev[1] in ("achat", "vente"):
+                        # Signal : graphique + analyse complète
+                        send(msg + "\n\n" + analysis_text(name, dec, an, st, stats),
+                             make_chart(name, dec, bars, events, st, an))
+                    else:
+                        send(msg)
+
+        paris = now_paris()
+        today = paris.date().isoformat()
+        if first_run and results:
+            report("🚀 Bot de signaux démarré.")
+            if paris.hour >= RECAP_HOUR:
+                new_saved["_recap_date"] = today
+        elif (results and paris.weekday() < 5 and paris.hour >= RECAP_HOUR
+              and saved.get("_recap_date") != today):
+            report("☀️ Point du matin — boussole 1 h")
+            new_saved["_recap_date"] = today
 
     if mode != "--history":
         STATE_FILE.write_text(json.dumps(new_saved, indent=2) + "\n")
