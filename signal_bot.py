@@ -48,7 +48,7 @@ SL_ATR = 1.5        # stop = 1,5 x ATR
 RR = 2.0            # objectif = 2 x le risque
 BAR_SECONDS = 3600  # bougies d'1 heure
 MAX_CATCHUP = 6     # au plus 6 bougies rattrapées si le bot a raté des passages
-CHART_BARS = 120    # le graphique montre les 120 dernières bougies d'1 h (5 jours)
+CHART_BARS = 72     # le graphique montre les 72 dernières bougies d'1 h (3 jours), format téléphone
 RECAP_HOUR = 8      # point du matin à 8 h, heure de Paris, du lundi au vendredi
 
 STATE_FILE = Path(__file__).with_name("state.json")
@@ -177,7 +177,8 @@ def run_signals(bars):
             events.append((t[i], "achat" if new_buy else "vente",
                            {"prix": entry, "stop": stop, "objectif": target}))
 
-    state = {"pos": pos, "entry": entry, "stop": stop, "target": target, "close": c[-1], "time": t[-1]}
+    state = {"pos": pos, "entry": entry, "stop": stop, "target": target, "close": c[-1], "time": t[-1],
+             "entry_time": t[entry_i] if entry_i >= 0 else None}
     return events, state, {"wins": wins, "losses": losses}
 
 
@@ -197,7 +198,7 @@ def rsi(values, length=14):
     return out
 
 
-def swing_levels(bars, price, look=CHART_BARS, k=5):
+def swing_levels(bars, price, look=120, k=5):
     """Résistance la plus proche au-dessus du prix et support le plus proche en dessous (sommets/creux récents)."""
     b = bars[-look:]
     highs = [b[i][2] for i in range(k, len(b) - k) if b[i][2] == max(x[2] for x in b[i - k:i + k + 1])]
@@ -210,7 +211,8 @@ def swing_levels(bars, price, look=CHART_BARS, k=5):
 def analyze(bars):
     c = [b[4] for b in bars]
     ef, es, et = ema(c, FAST), ema(c, SLOW), ema(c, TREND)
-    r = rsi(c)[-1]
+    rs = rsi(c)
+    r = rs[-1]
     price = c[-1]
     if price > et[-1] and es[-1] > et[-1]:
         bias, arrow, side = "HAUSSIÈRE", "⬆️", "achats seulement"
@@ -234,7 +236,8 @@ def analyze(bars):
     res, sup = swing_levels(bars, price)
     ch24 = (price / c[-25] - 1) * 100 if len(c) > 25 else 0.0
     return {"bias": bias, "arrow": arrow, "side": side, "trend": trend, "rsi": r, "mom": mom,
-            "res": res, "sup": sup, "ch24": ch24, "price": price, "ema": (ef, es, et)}
+            "res": res, "sup": sup, "ch24": ch24, "price": price, "ema": (ef, es, et),
+            "rsi_serie": rs, "time": bars[-1][0]}
 
 
 def analysis_text(name, dec, an, st, stats):
@@ -253,6 +256,7 @@ def analysis_text(name, dec, an, st, stats):
     if an["sup"] is not None:
         lv.append(f"Support {p(an['sup'])}")
     return (f"🧭 {name} — boussole 1 h : {an['bias']} {an['arrow']}\n"
+            f"Bougie 1 h clôturée le {fmt_time(an['time'])} (la même que sur le graphique)\n"
             f"Sens des scalps selon la règle : {an['side']}\n"
             f"Prix {p(an['price'])} ({an['ch24']:+.2f} % sur 24 h)\n"
             f"Tendance : {an['trend']}\n"
@@ -282,7 +286,9 @@ def load_pyplot():
 
 
 def make_chart(name, dec, bars, events, st, an):
-    """Image PNG : bougies d'1 h, EMA 20/50/200, flèches des signaux, stop/objectif, support/résistance."""
+    """Image PNG verticale (format téléphone) : bougies d'1 h, EMA 20/50/200, signaux, zone du trade
+    (entrée / stop / objectif), support / résistance, et RSI en dessous. Tout est calculé sur la même
+    dernière bougie que l'analyse."""
     plt = load_pyplot()
     if plt is None:
         return None
@@ -291,69 +297,120 @@ def make_chart(name, dec, bars, events, st, an):
     off = max(0, len(bars) - CHART_BARS)
     b = bars[off:]
     n = len(b)
+    right = n + 16  # place à droite pour les étiquettes de prix
     bg, fg, grid = "#131722", "#d1d4dc", "#2a2e39"
     up, dn = "#26a69a", "#ef5350"
-    fig, ax = plt.subplots(figsize=(10, 5.6), dpi=110)
-    fig.patch.set_facecolor(bg)
-    ax.set_facecolor(bg)
+    p = lambda x: f"{x:.{dec}f}"
 
+    fig, (ax, ax2) = plt.subplots(2, 1, figsize=(7.2, 12.8), dpi=150, sharex=True,
+                                  gridspec_kw={"height_ratios": [4.2, 1], "hspace": 0.05})
+    fig.patch.set_facecolor(bg)
+    for a in (ax, ax2):
+        a.set_facecolor(bg)
+        a.grid(color=grid, linewidth=0.6)
+        a.tick_params(colors=fg, labelsize=11)
+        a.yaxis.tick_right()
+        for sp in a.spines.values():
+            sp.set_color(grid)
+
+    # Bougies
     for i, (_, o, h, l, c) in enumerate(b):
         col = up if c >= o else dn
-        ax.vlines(i, l, h, color=col, linewidth=0.8)
-        ax.add_patch(Rectangle((i - 0.35, min(o, c)), 0.7, max(abs(c - o), (h - l) * 0.02 or 1e-9),
-                               facecolor=col, edgecolor=col))
+        ax.vlines(i, l, h, color=col, linewidth=1.1, zorder=3)
+        ax.add_patch(Rectangle((i - 0.33, min(o, c)), 0.66, max(abs(c - o), (h - l) * 0.02 or 1e-9),
+                               facecolor=col, edgecolor=col, zorder=3))
 
+    # Moyennes mobiles
     ef, es, et = an["ema"]
-    for serie, col, lab, lw in ((ef, "#26a69a", "EMA 20", 1), (es, "#ef9a9a", "EMA 50", 1), (et, "#2962ff", "EMA 200", 1.8)):
+    for serie, col, lab, lw in ((ef, "#26a69a", "EMA 20", 1.3), (es, "#ef9a9a", "EMA 50", 1.3),
+                                (et, "#2962ff", "EMA 200", 2.4)):
         ys = serie[off:]
         xs = [i for i, y in enumerate(ys) if y is not None]
-        ax.plot(xs, [ys[i] for i in xs], color=col, linewidth=lw, label=lab)
+        ax.plot(xs, [ys[i] for i in xs], color=col, linewidth=lw, label=lab, zorder=2)
 
     lo = min(x[3] for x in b)
     hi = max(x[2] for x in b)
-    pad = (hi - lo) * 0.04
     idx = {x[0]: i for i, x in enumerate(b)}
+
+    # Flèches des signaux
     for ts, kind, d in events:
         if ts in idx and kind in ("achat", "vente"):
             i = idx[ts]
             if kind == "achat":
-                ax.scatter(i, b[i][3] - pad, marker="^", s=120, color="#00e676", zorder=5)
+                ax.scatter(i, b[i][3] - (hi - lo) * 0.03, marker="^", s=260, color="#00e676", zorder=6)
             else:
-                ax.scatter(i, b[i][2] + pad, marker="v", s=120, color="#ff1744", zorder=5)
+                ax.scatter(i, b[i][2] + (hi - lo) * 0.03, marker="v", s=260, color="#ff1744", zorder=6)
 
-    lines_ = []
+    # Trade en cours : zones et lignes à partir de la bougie du signal
+    levels = []
+    ei = 0
     if st["pos"] != 0:
-        lines_ += [(st["target"], "#00e676", "--", "Objectif"), (st["stop"], "#ff1744", "--", "Stop")]
+        buy = st["pos"] == 1
+        e, sl, tp = st["entry"], st["stop"], st["target"]
+        ei = idx.get(st.get("entry_time"), 0)
+        ax.add_patch(Rectangle((ei, min(e, tp)), right - ei, abs(tp - e), facecolor="#00e676", alpha=0.14, zorder=1))
+        ax.add_patch(Rectangle((ei, min(e, sl)), right - ei, abs(e - sl), facecolor="#ff1744", alpha=0.14, zorder=1))
+        levels += [(tp, "#00e676", "--", "Objectif", True), (sl, "#ff1744", "--", "Stop", True),
+                   (e, "#ffffff", "-", "Entrée", True)]
+        tag = "#00c853" if buy else "#d50000"
+        sg = lambda x: ("+" if x >= 0 else "-") + p(abs(x))
+        banner = (f"{'ACHAT (BUY)' if buy else 'VENTE (SELL)'}  {p(e)}\n"
+                  f"Stop {p(sl)} ({sg(sl - e)})\nObjectif {p(tp)} ({sg(tp - e)})  ·  1:{RR:g}")
+    else:
+        tag = "#455a64"
+        banner = f"PAS DE SIGNAL EN COURS\nBoussole {an['bias']} : {an['side']}"
     if an["res"] is not None:
-        lines_.append((an["res"], "#9598a1", ":", "Résistance"))
+        levels.append((an["res"], "#b0bec5", ":", "Résistance", False))
     if an["sup"] is not None:
-        lines_.append((an["sup"], "#9598a1", ":", "Support"))
-    lines_.sort(key=lambda x: x[0])
-    ymin = min([lo] + [x[0] for x in lines_])
-    ymax = max([hi] + [x[0] for x in lines_])
-    gap = (ymax - ymin) * 0.055  # écart minimum entre deux étiquettes pour qu'elles ne se chevauchent pas
+        levels.append((an["sup"], "#b0bec5", ":", "Support", False))
+
+    levels.sort(key=lambda x: x[0])
+    ymin = min([lo] + [x[0] for x in levels])
+    ymax = max([hi] + [x[0] for x in levels])
+    span = ymax - ymin
+    ax.set_ylim(ymin - span * 0.06, ymax + span * 0.30)  # place en haut pour le bandeau
+    gap = span * 0.045
     last_y = None
-    for y, col, style, text in lines_:
-        ax.axhline(y, color=col, linestyle=style, linewidth=1)
+    for y, col, style, text, trade in levels:
+        if trade:
+            ax.hlines(y, ei, right, color=col, linestyle=style, linewidth=1.6, zorder=4)
+        else:
+            ax.axhline(y, color=col, linestyle=style, linewidth=1.2, zorder=1)
         ty = y if last_y is None else max(y, last_y + gap)
-        ax.text(n + 0.5, ty, f" {text} {y:.{dec}f}", color=col, va="center", fontsize=8,
-                bbox=dict(facecolor=bg, edgecolor="none", pad=1.5), zorder=6)
+        ax.text(right - 0.3, ty, f"{text} {p(y)}", color=col, va="center", ha="right", fontsize=11,
+                fontweight="bold" if trade else "normal", zorder=7,
+                bbox=dict(facecolor=bg, edgecolor="none", pad=1.5))
         last_y = ty
 
-    ticks = []
+    ax.text(0.02, 0.985, banner, transform=ax.transAxes, va="top", ha="left", color="white",
+            fontsize=15, fontweight="bold", linespacing=1.35, zorder=8,
+            bbox=dict(boxstyle="round,pad=0.5", facecolor=tag, edgecolor="none"))
+    ax.legend(loc="lower left", fontsize=10, facecolor=bg, edgecolor=grid, labelcolor=fg)
+    ax.set_title(f"{name}  ·  1 h  ·  {p(an['price'])}\nClôture {fmt_time(an['time'])}  ·  boussole {an['bias']}",
+                 color=fg, fontsize=14, loc="left", fontweight="bold")
+
+    # RSI : le même que dans l'analyse
+    rs = an["rsi_serie"][off:]
+    xs = [i for i, y in enumerate(rs) if y is not None]
+    ax2.plot(xs, [rs[i] for i in xs], color="#ab47bc", linewidth=1.6)
+    ax2.axhline(70, color="#ef5350", linestyle="--", linewidth=0.9)
+    ax2.axhline(30, color="#26a69a", linestyle="--", linewidth=0.9)
+    ax2.axhline(50, color=grid, linewidth=0.9)
+    ax2.set_ylim(10, 90)
+    ax2.set_yticks([30, 50, 70])
+    ax2.text(0.02, 0.88, f"RSI 14 : {an['rsi']:.0f} ({an['mom']})", transform=ax2.transAxes,
+             color=fg, fontsize=12, va="top", fontweight="bold")
+
+    # Axe du temps, heure de Paris
+    ticks, labels = [], []
     for i, x in enumerate(b):
-        if time.gmtime(x[0]).tm_hour == 0 and (not ticks or i - ticks[-1] >= 12):
+        d = to_paris(x[0])
+        if d.hour in (0, 12) and (not ticks or i - ticks[-1] >= 8):
             ticks.append(i)
-    ax.set_xticks(ticks)
-    ax.set_xticklabels([time.strftime("%d/%m", time.gmtime(b[i][0])) for i in ticks])
-    ax.set_xlim(-1, n + 14)
-    ax.tick_params(colors=fg, labelsize=8)
-    ax.yaxis.tick_right()
-    ax.grid(color=grid, linewidth=0.6)
-    for sp in ax.spines.values():
-        sp.set_color(grid)
-    ax.legend(loc="upper left", fontsize=8, facecolor=bg, edgecolor=grid, labelcolor=fg)
-    ax.set_title(f"{name} · 1 h · {an['price']:.{dec}f} · boussole {an['bias']}", color=fg, fontsize=11, loc="left")
+            labels.append(d.strftime("%d/%m") if d.hour == 0 else "12h")
+    ax2.set_xticks(ticks)
+    ax2.set_xticklabels(labels)
+    ax2.set_xlim(-1, right)
 
     buf = io.BytesIO()
     fig.savefig(buf, format="png", bbox_inches="tight", facecolor=bg)
@@ -362,8 +419,17 @@ def make_chart(name, dec, bars, events, st, an):
 
 
 # ───── Messages ──────────────────────────────────────────────────────────────
+def to_paris(ts):
+    try:
+        from zoneinfo import ZoneInfo
+        return datetime.fromtimestamp(ts, ZoneInfo("Europe/Paris"))
+    except Exception:  # pas de base de fuseaux horaires : heure d'hiver de Paris
+        return datetime.fromtimestamp(ts, timezone.utc) + timedelta(hours=1)
+
+
 def fmt_time(ts):
-    return time.strftime("%d/%m %H:%M UTC", time.gmtime(ts + BAR_SECONDS))
+    """Heure de CLÔTURE de la bougie d'1 h, heure de Paris."""
+    return to_paris(ts + BAR_SECONDS).strftime("%d/%m %H:%M") + " heure de Paris"
 
 
 def event_message(name, dec, ev):
@@ -524,9 +590,12 @@ def main():
                 if ev[0] > min_time:
                     msg = event_message(name, dec, ev)
                     if ev[1] in ("achat", "vente"):
-                        # Signal : graphique + analyse complète
-                        send(msg + "\n\n" + analysis_text(name, dec, an, st, stats),
-                             make_chart(name, dec, bars, events, st, an))
+                        # Signal : graphique + analyse calculés tous les deux sur la bougie du signal
+                        sub = bars[:[x[0] for x in bars].index(ev[0]) + 1]
+                        ev_s, st_s, stats_s = run_signals(sub)
+                        an_s = analyze(sub)
+                        send(msg + "\n\n" + analysis_text(name, dec, an_s, st_s, stats_s),
+                             make_chart(name, dec, sub, ev_s, st_s, an_s))
                     else:
                         send(msg)
 
